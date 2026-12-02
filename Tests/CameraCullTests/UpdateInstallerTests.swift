@@ -74,6 +74,33 @@ struct UpdateInstallerTests {
         #expect(!other.matches(processID: process.processIdentifier))
     }
 
+    @Test("从 Gatekeeper 的只读挂载恢复原安装路径")
+    func locatesTranslocatedSource() {
+        let mount = "/private/var/folders/test/T/AppTranslocation/679A5B6D-BB1B-4489-92BE-EACF729CF52E"
+        let installed = "/Users/test/Applications/影择.app"
+        #expect(AppUpdateInstaller.translocatedSource(
+            runningURL: URL(fileURLWithPath: mount + "/d/影择.app"),
+            mountPoint: mount, mountSource: installed, fileSystem: "nullfs", isReadOnly: true
+        )?.path == installed)
+    }
+
+    @Test("拒绝普通安装盘、其他挂载和不匹配的应用路径")
+    func rejectsUnrelatedMountSources() {
+        let mount = "/private/var/folders/test/T/AppTranslocation/679A5B6D-BB1B-4489-92BE-EACF729CF52E"
+        let running = URL(fileURLWithPath: mount + "/d/影择.app")
+        let installed = "/Applications/影择.app"
+        #expect(AppUpdateInstaller.translocatedSource(
+            runningURL: URL(fileURLWithPath: "/Volumes/影择/影择.app"),
+            mountPoint: "/Volumes/影择", mountSource: "/dev/disk4s1", fileSystem: "hfs", isReadOnly: true
+        ) == nil)
+        #expect(AppUpdateInstaller.translocatedSource(
+            runningURL: running, mountPoint: mount, mountSource: installed, fileSystem: "nullfs", isReadOnly: false
+        ) == nil)
+        #expect(AppUpdateInstaller.translocatedSource(
+            runningURL: running, mountPoint: mount, mountSource: "/Applications/副本.app", fileSystem: "nullfs", isReadOnly: true
+        ) == nil)
+    }
+
     @Test("更新重启前立即写入尚未自动保存的评分")
     @MainActor
     func savesPendingProjectChangesBeforeRestart() throws {

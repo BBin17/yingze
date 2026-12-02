@@ -208,17 +208,61 @@ struct AppUpdateInstaller {
             return running
         }
 
-        // Launch Services may run the app from a read-only location. Use the path
-        // supplied by the updater only if it contains the same signed code.
-        let arguments = CommandLine.arguments
-        guard arguments.count == 3, arguments[1] == installationPathArgument,
-              arguments[2].hasPrefix("/"),
-              let installed = Bundle(url: URL(fileURLWithPath: arguments[2], isDirectory: true)),
+        let originalURL = translocatedSource(of: running.bundleURL) ?? suppliedInstallationURL()
+        guard let originalURL,
+              let installed = Bundle(url: originalURL),
+              try originalURL.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly == false,
               installed.bundleIdentifier == running.bundleIdentifier,
               let identity = try? AppCodeIdentity(at: installed.bundleURL),
               identity.matches(processID: getpid())
         else { throw UpdateInstallError.unsupportedLocation }
         return installed
+    }
+
+    private static func suppliedInstallationURL() -> URL? {
+        let arguments = CommandLine.arguments
+        guard arguments.count == 3, arguments[1] == installationPathArgument,
+              arguments[2].hasPrefix("/")
+        else { return nil }
+        return URL(fileURLWithPath: arguments[2], isDirectory: true)
+    }
+
+    private static func translocatedSource(of runningURL: URL) -> URL? {
+        var mount = statfs()
+        guard statfs(runningURL.path, &mount) == 0 else { return nil }
+        return translocatedSource(
+            runningURL: runningURL,
+            mountPoint: mountName(mount.f_mntonname),
+            mountSource: mountName(mount.f_mntfromname),
+            fileSystem: mountName(mount.f_fstypename),
+            isReadOnly: mount.f_flags & UInt32(MNT_RDONLY) != 0
+        )
+    }
+
+    private static func mountName<Field>(_ field: Field) -> String {
+        withUnsafeBytes(of: field) { bytes in
+            guard let end = bytes.firstIndex(of: 0) else { return "" }
+            return String(bytes: bytes[..<end], encoding: .utf8) ?? ""
+        }
+    }
+
+    static func translocatedSource(
+        runningURL: URL, mountPoint: String, mountSource: String, fileSystem: String, isReadOnly: Bool
+    ) -> URL? {
+        // Gatekeeper's read-only nullfs mount can expose the source bundle path.
+        // Other mount layouts must use the updater's explicit path or manual installation.
+        guard isReadOnly, fileSystem == "nullfs", mountPoint.hasPrefix("/"), mountSource.hasPrefix("/")
+        else { return nil }
+        let mountURL = URL(fileURLWithPath: mountPoint, isDirectory: true).standardizedFileURL
+        let sourceURL = URL(fileURLWithPath: mountSource, isDirectory: true).standardizedFileURL
+        guard mountURL.deletingLastPathComponent().lastPathComponent == "AppTranslocation",
+              UUID(uuidString: mountURL.lastPathComponent) != nil,
+              sourceURL.pathExtension.lowercased() == "app",
+              sourceURL != runningURL.standardizedFileURL,
+              mountURL.appendingPathComponent("d", isDirectory: true)
+                  .appendingPathComponent(sourceURL.lastPathComponent).path == runningURL.standardizedFileURL.path
+        else { return nil }
+        return sourceURL
     }
 
     @MainActor
@@ -245,17 +289,18 @@ struct AppUpdateInstaller {
         configuration.arguments = [installationPathArgument, url.path]
         let app = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
 
-        let deadline = ContinuousClock.now + .seconds(10)
-        while !app.isTerminated && !app.isFinishedLaunching && ContinuousClock.now < deadline {
+        let deadline = ContinuousClock.now + .seconds(30)
+        // Launch Services can mark the translocated app as launched before
+        // Security can verify the new process. Wait for both signals.
+        while !app.isTerminated {
+            if app.isFinishedLaunching, identity.matches(processID: app.processIdentifier) { return }
+            guard ContinuousClock.now < deadline else { break }
             try await Task.sleep(for: .milliseconds(100))
         }
         guard !app.isTerminated else { throw UpdateInstallError.launchFailed }
         // Gatekeeper can launch the new process from a different bundle URL.
         // A live process with an unconfirmed identity must not trigger a second launch.
-        guard app.isFinishedLaunching, identity.matches(processID: app.processIdentifier) else {
-            if app.isTerminated { throw UpdateInstallError.launchFailed }
-            throw UpdateInstallError.launchUnconfirmed(backup)
-        }
+        throw UpdateInstallError.launchUnconfirmed(backup)
     }
 
     @MainActor
