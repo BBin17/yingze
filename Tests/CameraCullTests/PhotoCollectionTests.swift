@@ -25,16 +25,46 @@ struct PhotoCollectionTests {
         ) == 1)
     }
 
+    @Test("双图以各自的原始像素尺寸显示并对齐屏幕像素", arguments: [CGFloat(1), CGFloat(2)])
+    func comparisonActualPixelsUseEachImageSize(backingScale: CGFloat) {
+        let leftViewport = CGRect(x: 67.25, y: 12.25, width: 345.5, height: 401)
+        let rightViewport = leftViewport.offsetBy(dx: 350.5, dy: 0)
+        let leftPixels = CGSize(width: 8_001, height: 4_000)
+        let rightPixels = CGSize(width: 111, height: 231)
+        let pan = CGSize(width: 26, height: -13)
+
+        for (image, viewport) in [(leftPixels, leftViewport), (rightPixels, rightViewport)] {
+            let centerFrame = FocusZoom.actualPixelFrame(
+                imageSize: image, viewport: viewport, backingScale: backingScale, offset: .zero
+            )
+            let pannedFrame = FocusZoom.actualPixelFrame(
+                imageSize: image, viewport: viewport, backingScale: backingScale, offset: pan
+            )
+            #expect(pannedFrame.width * backingScale == image.width)
+            #expect(pannedFrame.height * backingScale == image.height)
+            let screenLeft = (pannedFrame.minX + viewport.minX) * backingScale
+            let screenTop = (pannedFrame.minY + viewport.minY) * backingScale
+            #expect(screenLeft == screenLeft.rounded())
+            #expect(screenTop == screenTop.rounded())
+            #expect(pannedFrame.minX - centerFrame.minX == pan.width)
+            #expect(pannedFrame.minY - centerFrame.minY == pan.height)
+        }
+    }
+
     @Test("刷新项目保留原有选片状态并接纳新照片")
     func refreshMergePreservesSessionState() {
         var saved = group(.reject)
         saved.id = "existing"
+        saved.fileIdentity = PhotoGroupIdentity(
+            jpeg: PhotoFileIdentity(inode: 42, size: 100, createdAt: 0, modifiedAt: 0)
+        )
         saved.rating = 5
         saved.colorLabel = .blue
         saved.operationState = .archived
 
         var rescanned = group(.undecided)
         rescanned.id = "existing"
+        rescanned.fileIdentity = saved.fileIdentity
         rescanned.rating = 2
         rescanned.colorLabel = .red
         var newGroup = group(.undecided)
@@ -42,7 +72,10 @@ struct PhotoCollectionTests {
         newGroup.rating = 3
         newGroup.colorLabel = .green
 
-        let merged = ProjectRefreshMerger.merge(scanned: [rescanned, newGroup], previous: [saved])
+        var session = CullSession.empty
+        session.groups = [saved]
+        ProjectRefreshMerger.merge(scanned: [rescanned, newGroup], into: &session)
+        let merged = session.groups
         #expect(merged.count == 2)
         #expect(merged[0].pickState == .reject)
         #expect(merged[0].rating == 5)
@@ -455,6 +488,102 @@ struct ProjectSessionTests {
         #expect(reopened.presentedError == nil)
         #expect(reopened.groups.map(\.baseName) == ["A", "B"])
         #expect(reopened.groups.first == previousGroups.first)
+    }
+
+    @Test("子目录移走再放回并重开项目时恢复原照片的标记", arguments: [false, true])
+    @MainActor
+    func restoringSubdirectoryAfterReopeningKeepsMarks(legacyProject: Bool) async throws {
+        let root = try temporaryScanDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try makeScanSource(in: root, named: "Source", photos: ["B"])
+        let subdirectory = try makeScanSource(in: source, named: "Card01", photos: ["A"])
+        let offline = root.appendingPathComponent("Offline", isDirectory: true)
+        let storage = root.appendingPathComponent("Sessions", isDirectory: true)
+        let store = SessionStore(storageDirectory: storage)
+        store.openSource(source, projectName: "子目录恢复测试")
+        try await waitForScan(store)
+
+        let photoID = try #require(store.groups.first { $0.baseName == "A" }?.id)
+        store.focus(photoID)
+        store.setRating(5)
+        store.setColor(.red)
+        store.setPickState(.keep)
+        let projectID = try #require(store.currentProjectID)
+        if legacyProject {
+            var oldRecord = store.session
+            oldRecord.missingGroups = nil
+            for index in oldRecord.groups.indices {
+                oldRecord.groups[index].fileIdentity = nil
+            }
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let recordURL = storage.appendingPathComponent("Projects/\(projectID.uuidString).json")
+            try encoder.encode(oldRecord).write(to: recordURL, options: .atomic)
+            store.continueProject(projectID)
+        }
+        try FileManager.default.moveItem(at: subdirectory, to: offline)
+        store.refreshProject()
+        try await waitForScan(store)
+        #expect(store.presentedError == nil)
+        #expect(store.groups.map(\.baseName) == ["B"])
+
+        let reopened = SessionStore(storageDirectory: storage)
+        reopened.continueProject(projectID)
+        #expect(reopened.groups.map(\.baseName) == ["B"])
+        try FileManager.default.moveItem(at: offline, to: subdirectory)
+        reopened.refreshProject()
+        try await waitForScan(reopened)
+
+        let restored = SessionStore(storageDirectory: storage)
+        restored.continueProject(projectID)
+        let photo = try #require(restored.groups.first { $0.id == photoID })
+        #expect(photo.rating == 5)
+        #expect(photo.colorLabel == .red)
+        #expect(photo.pickState == .keep)
+    }
+
+    @Test("刷新和撤销均不会给同路径同名的新照片套用旧标记")
+    @MainActor
+    func sameNameReplacementDoesNotInheritMarks() async throws {
+        let root = try temporaryScanDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try makeScanSource(in: root, named: "Source", photos: [])
+        let photoURL = source.appendingPathComponent("A.JPG")
+        try Data("old".utf8).write(to: photoURL)
+        let originalDate = try #require(photoURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let storage = root.appendingPathComponent("Sessions", isDirectory: true)
+        let store = SessionStore(storageDirectory: storage)
+        store.openSource(source, projectName: "同名照片测试")
+        try await waitForScan(store)
+        store.setRating(4)
+        store.setColor(.blue)
+        store.setPickState(.keep)
+
+        let original = root.appendingPathComponent("Original.JPG")
+        try FileManager.default.moveItem(at: photoURL, to: original)
+        try Data("new".utf8).write(to: photoURL)
+        try FileManager.default.setAttributes([.modificationDate: originalDate], ofItemAtPath: photoURL.path)
+        store.refreshProject()
+        try await waitForScan(store)
+        let replacement = try #require(store.groups.first)
+        #expect(replacement.rating == 0)
+        #expect(replacement.colorLabel == .none)
+        #expect(replacement.pickState == .undecided)
+        store.undo()
+        #expect(store.groups.first == replacement)
+        let projectID = try #require(store.currentProjectID)
+
+        let reopened = SessionStore(storageDirectory: storage)
+        reopened.continueProject(projectID)
+        #expect(reopened.groups.first == replacement)
+        try FileManager.default.removeItem(at: photoURL)
+        try FileManager.default.moveItem(at: original, to: photoURL)
+        reopened.refreshProject()
+        try await waitForScan(reopened)
+        let restored = try #require(reopened.groups.first)
+        #expect(restored.rating == 4)
+        #expect(restored.colorLabel == .blue)
+        #expect(restored.pickState == .keep)
     }
 
     @Test("项目索引丢失时从备份恢复")

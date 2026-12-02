@@ -1050,12 +1050,16 @@ private struct PreviewInspector: View {
 }
 
 private struct ComparePhotosView: View {
+    private struct Zoom {
+        var scale = 1.0
+        var offset = CGSize.zero
+        var actualPixels = false
+    }
+
     @EnvironmentObject private var store: SessionStore
     @State private var synchronizesZoom = true
-    @State private var sharedScale = 1.0
-    @State private var sharedOffset = CGSize.zero
-    @State private var individualScales: [String: Double] = [:]
-    @State private var individualOffsets: [String: CGSize] = [:]
+    @State private var sharedZoom = Zoom()
+    @State private var individualZoom: [String: Zoom] = [:]
 
     var body: some View {
         let isSurvey = store.browserMode == .survey
@@ -1076,14 +1080,14 @@ private struct ComparePhotosView: View {
                     let tileHeight = max(120, (geometry.size.height - CGFloat(max(0, rowCount - 1)) * 5) / CGFloat(rowCount))
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: columnCount), spacing: 5) {
                         ForEach(groups) { group in
-                            comparisonTile(group)
+                            comparisonTile(group, isSurvey: isSurvey)
                                 .frame(height: tileHeight)
                         }
                     }
                 }
                 .padding(5)
             }
-            compareZoomBar(groups: groups)
+            compareZoomBar(groups: groups, isSurvey: isSurvey)
         }
         .background(Color.black.opacity(0.94))
     }
@@ -1113,28 +1117,32 @@ private struct ComparePhotosView: View {
                 .toggleStyle(.checkbox)
             Toggle("同步缩放", isOn: $synchronizesZoom)
                 .toggleStyle(.switch)
-                .help("开启后，所有照片使用相同的缩放比例和位置")
+            .help(isSurvey ? "开启后，所有照片同步缩放和平移" : "开启后，两张照片同步缩放、平移和切换原始像素")
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 12)
         .frame(height: 48)
         .background(.black.opacity(0.42))
         .onChange(of: synchronizesZoom) { _, enabled in
-            guard enabled, let selectedID = store.session.selectedGroupID else { return }
-            sharedScale = individualScales[selectedID] ?? sharedScale
-            sharedOffset = individualOffsets[selectedID] ?? sharedOffset
+            if enabled, let selectedID = focusedComparisonID(in: groups) {
+                sharedZoom = individualZoom[selectedID] ?? sharedZoom
+            } else if !enabled && !isSurvey && sharedZoom.actualPixels {
+                for group in groups { individualZoom[group.id] = sharedZoom }
+            }
         }
     }
 
-    private func comparisonTile(_ group: PhotoGroup) -> some View {
-        let scale = scaleBinding(for: group.id)
+    private func comparisonTile(_ group: PhotoGroup, isSurvey: Bool) -> some View {
+        let zoom = zoomBinding(for: group.id)
+        let actualPixels = !isSurvey && zoom.wrappedValue.actualPixels
         return ZStack {
             Color.black
             ZoomablePhoto(
                 url: store.previewURL(for: group),
-                maxPixelSize: store.previewPixelSize(for: group, fittingWindow: scale.wrappedValue <= 1.001),
-                scale: scale,
-                offset: offsetBinding(for: group.id)
+                maxPixelSize: actualPixels ? 0 : store.previewPixelSize(for: group, fittingWindow: zoom.scale.wrappedValue <= 1.001),
+                scale: zoom.scale,
+                offset: zoom.offset,
+                actualPixels: actualPixels
             )
             VStack {
                 Spacer()
@@ -1158,19 +1166,36 @@ private struct ComparePhotosView: View {
         .overlay(Rectangle().stroke(group.id == store.session.selectedGroupID ? Color.accentColor : .white.opacity(0.12), lineWidth: group.id == store.session.selectedGroupID ? 3 : 1))
     }
 
-    private func compareZoomBar(groups: [PhotoGroup]) -> some View {
-        let zoom = activeScaleBinding(groups: groups)
+    private func compareZoomBar(groups: [PhotoGroup], isSurvey: Bool) -> some View {
+        let zoom = zoomBinding(for: focusedComparisonID(in: groups))
+        let actualPixels = !isSurvey && zoom.wrappedValue.actualPixels
+        let scale = zoom.scale.wrappedValue
         return HStack(spacing: 12) {
-            Label("鼠标滚轮缩放", systemImage: "computermouse")
+            Label(actualPixels ? "拖动查看细节" : "鼠标滚轮缩放", systemImage: "computermouse")
                 .foregroundStyle(.secondary)
             Spacer()
             Image(systemName: "minus.magnifyingglass")
-            Slider(value: zoom, in: 1...8)
+            Slider(value: zoom.scale, in: 1...8)
                 .frame(maxWidth: 260)
+                .disabled(actualPixels)
+                .accessibilityLabel("相对窗口的缩放倍率")
             Image(systemName: "plus.magnifyingglass")
-            Text("\(Int(zoom.wrappedValue * 100))%")
-                .font(.caption.monospacedDigit())
-                .frame(width: 48, alignment: .trailing)
+            if isSurvey {
+                Text("\(Int(scale * 100))%")
+                    .font(.caption.monospacedDigit())
+                    .frame(width: 48, alignment: .trailing)
+            } else {
+                Text(actualPixels || scale <= 1.001 ? "" : "×\(scale.formatted(.number.precision(.fractionLength(0...2))))")
+                    .font(.caption.monospacedDigit())
+                    .frame(width: 48, alignment: .trailing)
+                Button("原始像素 100%") {
+                    zoom.wrappedValue = Zoom(actualPixels: !actualPixels)
+                }
+                .appButton(actualPixels ? .primary : .secondary, controlSize: .small)
+                .disabled(groups.count < 2)
+                .accessibilityAddTraits(actualPixels ? .isSelected : [])
+                .help(actualPixels ? "恢复适合窗口" : "按屏幕像素 1:1 显示原图")
+            }
             Button("复位") { resetZoom() }
                 .appButton(.secondary, controlSize: .small)
                 .help("恢复所有照片为适合窗口大小")
@@ -1181,33 +1206,21 @@ private struct ComparePhotosView: View {
         .background(.black.opacity(0.42))
     }
 
-    private func scaleBinding(for id: String) -> Binding<Double> {
-        if synchronizesZoom { return $sharedScale }
+    private func zoomBinding(for id: String?) -> Binding<Zoom> {
+        guard !synchronizesZoom, let id else { return $sharedZoom }
         return Binding(
-            get: { individualScales[id] ?? 1 },
-            set: { individualScales[id] = $0 }
+            get: { individualZoom[id] ?? Zoom() },
+            set: { individualZoom[id] = $0 }
         )
     }
 
-    private func offsetBinding(for id: String) -> Binding<CGSize> {
-        if synchronizesZoom { return $sharedOffset }
-        return Binding(
-            get: { individualOffsets[id] ?? .zero },
-            set: { individualOffsets[id] = $0 }
-        )
-    }
-
-    private func activeScaleBinding(groups: [PhotoGroup]) -> Binding<Double> {
-        if synchronizesZoom { return $sharedScale }
-        let id = store.session.selectedGroupID ?? groups.first?.id ?? ""
-        return scaleBinding(for: id)
+    private func focusedComparisonID(in groups: [PhotoGroup]) -> String? {
+        groups.first { $0.id == store.session.selectedGroupID }?.id ?? groups.first?.id
     }
 
     private func resetZoom() {
-        sharedScale = 1
-        sharedOffset = .zero
-        individualScales.removeAll()
-        individualOffsets.removeAll()
+        sharedZoom = Zoom()
+        individualZoom.removeAll()
     }
 }
 
@@ -1216,44 +1229,44 @@ private struct ZoomablePhoto: View {
     let maxPixelSize: Int
     @Binding var scale: Double
     @Binding var offset: CGSize
+    var actualPixels = false
     var onDoubleClick: (() -> Void)? = nil
     @State private var gestureScale = 1.0
-    @State private var dragStart = CGSize.zero
+    @State private var dragStart: CGSize?
 
     var body: some View {
-        PhotoImage(url: url, maxPixelSize: maxPixelSize, scale: scale * gestureScale, offset: offset)
+        PhotoImage(url: url, maxPixelSize: maxPixelSize, scale: scale * gestureScale, offset: offset, actualPixels: actualPixels)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .gesture(MagnifyGesture()
-                .onChanged { gestureScale = $0.magnification }
+                .onChanged {
+                    if !actualPixels { gestureScale = $0.magnification }
+                }
                 .onEnded { value in
-                    scale = min(8, max(1, scale * value.magnification))
                     gestureScale = 1
-                    resetOffsetIfNeeded()
+                    if !actualPixels { applyZoom(factor: value.magnification) }
                 })
             .simultaneousGesture(DragGesture()
-                .onChanged { value in offset = CGSize(width: dragStart.width + value.translation.width, height: dragStart.height + value.translation.height) }
-                .onEnded { _ in dragStart = offset })
+                .onChanged { value in
+                    let start = dragStart ?? offset
+                    dragStart = start
+                    offset = CGSize(width: start.width + value.translation.width, height: start.height + value.translation.height)
+                }
+                .onEnded { _ in dragStart = nil })
             .onTapGesture(count: 2) { onDoubleClick?() }
-            .background(ScrollWheelZoomMonitor { delta in
-                let factor = exp(Double(delta) * 0.025)
-                scale = min(8, max(1, scale * factor))
-                resetOffsetIfNeeded()
-            })
+            .background(ScrollWheelZoomMonitor(onScroll: actualPixels ? nil : { delta in
+                applyZoom(factor: exp(Double(delta) * 0.025))
+            }))
             .clipped()
     }
 
-    private func resetOffsetIfNeeded() {
-        if scale <= 1.001 {
-            offset = .zero
-            dragStart = .zero
-        } else {
-            dragStart = offset
-        }
+    private func applyZoom(factor: Double) {
+        scale = min(8, max(1, scale * factor))
+        if scale <= 1.001 { offset = .zero }
     }
 }
 
 private struct ScrollWheelZoomMonitor: NSViewRepresentable {
-    let onScroll: (CGFloat) -> Void
+    let onScroll: ((CGFloat) -> Void)?
 
     func makeNSView(context: Context) -> MonitorView {
         let view = MonitorView()
@@ -1279,10 +1292,10 @@ private struct ScrollWheelZoomMonitor: NSViewRepresentable {
         private func installMonitorIfNeeded() {
             guard monitor == nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-                guard let self, event.window === self.window else { return event }
+                guard let self, let onScroll = self.onScroll, event.window === self.window else { return event }
                 let point = self.convert(event.locationInWindow, from: nil)
                 guard self.bounds.contains(point), abs(event.scrollingDeltaY) > 0 else { return event }
-                self.onScroll?(event.scrollingDeltaY)
+                onScroll(event.scrollingDeltaY)
                 return nil
             }
         }
@@ -1315,6 +1328,8 @@ private struct PhotoImage: View {
     var displayMode: ContentMode = .fit
     var scale = 1.0
     var offset = CGSize.zero
+    var actualPixels = false
+    @Environment(\.displayScale) private var displayScale
     @State private var completion: Completion?
     @State private var attempt = 0
 
@@ -1325,11 +1340,27 @@ private struct PhotoImage: View {
                 placeholder("没有预览文件", canRetry: false)
             } else if let completion, completion.request == request {
                 if let image = completion.image {
-                    Image(nsImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: displayMode)
-                        .scaleEffect(scale)
-                        .offset(x: offset.width, y: offset.height)
+                    if actualPixels {
+                        GeometryReader { geometry in
+                            let frame = FocusZoom.actualPixelFrame(
+                                imageSize: image.size,
+                                viewport: geometry.frame(in: .global),
+                                backingScale: displayScale,
+                                offset: offset
+                            )
+                            Image(nsImage: image)
+                                .resizable()
+                                .interpolation(.none)
+                                .frame(width: frame.width, height: frame.height)
+                                .position(x: frame.midX, y: frame.midY)
+                        }
+                    } else {
+                        Image(nsImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: displayMode)
+                            .scaleEffect(scale)
+                            .offset(x: offset.width, y: offset.height)
+                    }
                 } else {
                     placeholder("预览失败", canRetry: true)
                 }

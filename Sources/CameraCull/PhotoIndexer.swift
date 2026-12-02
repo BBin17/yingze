@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import ImageIO
 
@@ -97,6 +98,7 @@ struct PhotoIndexer: Sendable {
                 pixelHeight: nil,
                 pairingConflicts: bucket.conflicts
             )
+            group.fileIdentity = Self.fileIdentity(for: group)
             if includeCaptureMetadata {
                 group = PhotoMetadataReader.enrich(group)
             }
@@ -115,6 +117,30 @@ struct PhotoIndexer: Sendable {
         try Task.checkCancellation()
         try validateDirectory(directory)
         return result
+    }
+
+    static func fileIdentity(for group: PhotoGroup) -> PhotoGroupIdentity? {
+        let jpeg = fileIdentity(at: group.jpegURL)
+        let heic = fileIdentity(at: group.heicURL)
+        let raw = fileIdentity(at: group.rawURL)
+        guard jpeg != nil || heic != nil || raw != nil else { return nil }
+        return PhotoGroupIdentity(jpeg: jpeg, heic: heic, raw: raw)
+    }
+
+    private static func fileIdentity(at url: URL?) -> PhotoFileIdentity? {
+        guard let url else { return nil }
+        return url.withUnsafeFileSystemRepresentation { path in
+            var info = stat()
+            guard let path, fstatat(AT_FDCWD, path, &info, 0) == 0,
+                  info.st_mode & S_IFMT == S_IFREG, info.st_ino != 0
+            else { return nil }
+            return PhotoFileIdentity(
+                inode: info.st_ino,
+                size: info.st_size,
+                createdAt: Double(info.st_birthtimespec.tv_sec) + Double(info.st_birthtimespec.tv_nsec) / 1e9,
+                modifiedAt: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9
+            )
+        }
     }
 
     private func validateDirectory(_ url: URL) throws {

@@ -8,10 +8,17 @@ private struct ProjectIndex: Codable {
 }
 
 enum ProjectRefreshMerger {
-    static func merge(scanned: [PhotoGroup], previous: [PhotoGroup]) -> [PhotoGroup] {
-        let previousByID = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
-        return scanned.map { scannedGroup in
-            guard let saved = previousByID[scannedGroup.id] else { return scannedGroup }
+    static func merge(scanned: [PhotoGroup], into session: inout CullSession) {
+        var previousByID = Dictionary(grouping: session.groups + (session.missingGroups ?? []), by: \.id)
+        session.groups = scanned.map { scannedGroup in
+            guard let identity = scannedGroup.fileIdentity,
+                  var candidates = previousByID[scannedGroup.id],
+                  let match = candidates.firstIndex(where: { saved in
+                      saved.fileIdentity.map(identity.matches) == true
+                  })
+            else { return scannedGroup }
+            let saved = candidates.remove(at: match)
+            previousByID[scannedGroup.id] = candidates.isEmpty ? nil : candidates
             var merged = scannedGroup
             merged.rating = saved.rating
             merged.colorLabel = saved.colorLabel
@@ -22,6 +29,12 @@ enum ProjectRefreshMerger {
                 ? saved.analysis
                 : nil
             return merged
+        }
+        session.missingGroups = previousByID.keys.sorted().flatMap { id in
+            previousByID[id, default: []].filter {
+                $0.rating != 0 || $0.colorLabel != .none || $0.pickState != .undecided ||
+                    $0.xmpURL != nil || $0.operationState != .pending || $0.analysis != nil
+            }
         }
     }
 }
@@ -241,6 +254,7 @@ final class SessionStore: ObservableObject {
 
     func refreshProject() {
         guard let source = session.sourceURL, let projectID = currentProjectID, !isIndexing else { return }
+        prepareLegacyPhotoIdentities()
         startScan(directory: source, projectID: projectID, refreshing: true)
     }
 
@@ -276,7 +290,7 @@ final class SessionStore: ObservableObject {
                 }
                 guard !Task.isCancelled, currentProjectID == projectID else { return }
                 if refreshing {
-                    session.groups = ProjectRefreshMerger.merge(scanned: result, previous: session.groups)
+                    ProjectRefreshMerger.merge(scanned: result, into: &session)
                 }
                 let validIDs = Set(session.groups.map(\.id))
                 multiSelectedIDs.formIntersection(validIDs)
@@ -284,7 +298,12 @@ final class SessionStore: ObservableObject {
                 ensureVisibleSelection()
                 if browserMode == .single, let id = session.selectedGroupID { loadMetadataIfNeeded(for: id) }
                 progressMessage = refreshing ? "刷新完成，共 \(result.count) 组照片" : "共 \(result.count) 组照片"
-                scheduleSave()
+                if refreshing {
+                    saveTask?.cancel()
+                    saveNow()
+                } else {
+                    scheduleSave()
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -525,14 +544,21 @@ final class SessionStore: ObservableObject {
     }
 
     func undo() {
-        guard let entries = undoStack.popLast(), let focused = entries.first else { return }
+        guard let entries = undoStack.popLast() else { return }
+        var restoredID: String?
         for entry in entries {
-            guard let index = session.groups.firstIndex(where: { $0.id == entry.id }) else { continue }
-            session.groups[index] = entry.previous
+            guard let index = session.groups.firstIndex(where: { $0.id == entry.id }),
+                  session.groups[index].fileIdentity == entry.previous.fileIdentity
+            else { continue }
+            session.groups[index].rating = entry.previous.rating
+            session.groups[index].colorLabel = entry.previous.colorLabel
+            session.groups[index].pickState = entry.previous.pickState
+            restoredID = restoredID ?? entry.id
         }
-        session.selectedGroupID = focused.id
-        ensureVisibleSelection()
         dismissUndoNotice()
+        guard let restoredID else { return }
+        session.selectedGroupID = restoredID
+        ensureVisibleSelection()
         scheduleSave()
     }
 
@@ -569,6 +595,7 @@ final class SessionStore: ObservableObject {
             cancelScan()
             session = saved
             discardOutdatedAnalysis()
+            prepareLegacyPhotoIdentities()
             currentProjectID = id
             try writeSession(session, id: id)
             try saveProjectIndex()
@@ -909,6 +936,7 @@ final class SessionStore: ObservableObject {
             guard currentProjectID == projectID, let metadata,
                   let index = session.groups.firstIndex(where: { $0.id == id }),
                   !session.groups[index].hasCaptureMetadata,
+                  session.groups[index].fileIdentity == group.fileIdentity,
                   session.groups[index].renderedPreviewURL == group.renderedPreviewURL,
                   session.groups[index].rawURL == group.rawURL
             else { return }
@@ -1016,10 +1044,19 @@ final class SessionStore: ObservableObject {
         let id = UUID()
         session = legacy
         discardOutdatedAnalysis()
+        prepareLegacyPhotoIdentities()
         currentProjectID = id
         try writeSession(session, id: id)
         upsertProjectSummary(id: id, session: session)
         try saveProjectIndex()
+    }
+
+    private func prepareLegacyPhotoIdentities() {
+        guard session.missingGroups == nil else { return }
+        for index in session.groups.indices {
+            session.groups[index].fileIdentity = PhotoIndexer.fileIdentity(for: session.groups[index])
+        }
+        session.missingGroups = []
     }
 
     private func refreshProjectSummariesFromSessions() {

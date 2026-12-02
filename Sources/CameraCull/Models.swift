@@ -379,6 +379,29 @@ struct AutoCullScene: Identifiable, Equatable, Sendable {
     }
 }
 
+struct PhotoFileIdentity: Codable, Hashable, Sendable {
+    var inode: UInt64
+    var size: Int64
+    var createdAt: Double
+    var modifiedAt: Double
+}
+
+struct PhotoGroupIdentity: Codable, Hashable, Sendable {
+    var jpeg: PhotoFileIdentity?
+    var heic: PhotoFileIdentity?
+    var raw: PhotoFileIdentity?
+
+    func matches(_ other: Self) -> Bool {
+        // Adding or removing a companion preserves the group when the shared images are unchanged.
+        let sharedFiles = [(jpeg, other.jpeg), (heic, other.heic), (raw, other.raw)]
+            .compactMap { left, right -> (PhotoFileIdentity, PhotoFileIdentity)? in
+                guard let left, let right else { return nil }
+                return (left, right)
+            }
+        return !sharedFiles.isEmpty && sharedFiles.allSatisfy { $0 == $1 }
+    }
+}
+
 struct PhotoGroup: Identifiable, Codable, Hashable, Sendable {
     var id: String
     var baseName: String
@@ -405,6 +428,7 @@ struct PhotoGroup: Identifiable, Codable, Hashable, Sendable {
     var pairingConflicts: [String]? = nil
     // Optional keeps sessions created before local automatic culling decodable.
     var analysis: PhotoAnalysis? = nil
+    var fileIdentity: PhotoGroupIdentity? = nil
 
     var renderedPreviewURL: URL? { jpegURL ?? heicURL }
     var preferredPreviewURL: URL? { renderedPreviewURL ?? rawURL }
@@ -493,6 +517,24 @@ struct PhotoGroup: Identifiable, Codable, Hashable, Sendable {
 }
 
 enum FocusZoom {
+    static func actualPixelFrame(
+        imageSize: CGSize,
+        viewport: CGRect,
+        backingScale: CGFloat,
+        offset: CGSize
+    ) -> CGRect {
+        let width = imageSize.width / backingScale
+        let height = imageSize.height / backingScale
+        let leftPixel = ((viewport.midX + offset.width) * backingScale - imageSize.width / 2).rounded()
+        let topPixel = ((viewport.midY + offset.height) * backingScale - imageSize.height / 2).rounded()
+        return CGRect(
+            x: leftPixel / backingScale - viewport.minX,
+            y: topPixel / backingScale - viewport.minY,
+            width: width,
+            height: height
+        )
+    }
+
     static func scale(
         pixelWidth: Int?,
         pixelHeight: Int?,
@@ -524,6 +566,8 @@ struct CullSession: Codable, Sendable {
     var selectedGroupID: String?
     var updatedAt: Date
     var pendingArchive: ArchiveRequest? = nil
+    // A nil value identifies sessions saved before file identities were recorded.
+    var missingGroups: [PhotoGroup]? = nil
 
     static let empty = CullSession(
         sourceURL: nil,
@@ -531,7 +575,8 @@ struct CullSession: Codable, Sendable {
         projectName: "",
         groups: [],
         selectedGroupID: nil,
-        updatedAt: .now
+        updatedAt: .now,
+        missingGroups: []
     )
 }
 
